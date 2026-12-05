@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Download radar",
+    "description": "Watches downloads started inside DSH: percentage, downloaded/total size and speed, with split tasks merged into one total. Alerts when the speed stays low and suggests a mirror per host. A header progress chip and in-session notices, each switchable.",
+    "detail": "docs/DETAIL.md"
+  }
+}

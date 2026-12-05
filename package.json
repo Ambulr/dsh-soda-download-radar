@@ -1,0 +1,56 @@
+{
+  "name": "dsh-soda-download-radar",
+  "version": "1.1.2",
+  "type": "module",
+  "description": "DSH 下载雷达：跟着 DSH 里的下载任务报进度（百分比 · MB/MB · 速度），拆分任务合并成一条总进度，慢速报警并按域名建议换镜像；顶部进度条与会话提醒两个开关，可各自关闭。在设置页里改阈值，保存立即生效。",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale",
+    "docs",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node test.mjs"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "download",
+    "progress",
+    "curl",
+    "wget",
+    "aria2"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Ambulr/dsh-soda-download-radar.git"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
+    }
+  }
+}

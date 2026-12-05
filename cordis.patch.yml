@@ -1,0 +1,21 @@
+- insert:
+    - id: dsh-download-radar
+      name: 'dsh-soda-download-radar'
+      config:
+        enabled: true
+        # 采样间隔（毫秒）
+        tickMs: 1500
+        # 慢速阈值：低于这个速度（KiB/s）持续一段时间就报警
+        slowMinKiBps: 200
+        # 连续多少秒低于阈值算「过慢」
+        slowWindowSec: 15
+        # 同一次下载两次报警的最小间隔（秒）
+        slowCooldownSec: 180
+        # 会话提醒：下载开始 / 慢速报警 / 下载完成时往会话里说话
+        sessionNotices: true
+        # 定时进度播报：>0 时每 N 秒往会话里补一条进度（0 = 只在关键节点说）
+        progressReportSec: 0
+        # 只对主会话说话，跳过子代理
+        onlyMainAgent: true
+        # 下载完成后在顶部进度条里保留多少秒
+        keepDoneSec: 25
