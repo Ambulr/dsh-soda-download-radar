@@ -17,7 +17,8 @@
     "docs",
     "icon.svg",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "README.zh.md"
   ],
   "scripts": {
     "test": "node test.mjs"
