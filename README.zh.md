@@ -87,6 +87,8 @@ node test.mjs
 | 顶部进度条拿不到数据 | bundle 的 Client 半没有 Host Remote 通道 | 一开始用独立端口（同 douyin-panel 的 ws 思路），2026-12-05 改成 webServer 同源路由，端口冲突和 CORS 一起没了 |
 | 改完版本重启，插件整个消失、路由 404、设置项也没有 | `package.json` 被 PowerShell 的 `Set-Content -Encoding UTF8` 改过，写成带 BOM 的 UTF-8；loader 的 `JSON.parse` 直接抛错，整包静默跳过 | **别用 PowerShell 改 `package.json`**（PS 5.1 会加 BOM）。用 write 工具或 Node 写；改完 `node -e "JSON.parse(fs.readFileSync(...))"` 验一遍 |
 | 设置页「保存」白底白字、开关样式跟宿主不像 | 设置面板里 `--dsw-alias-brand-primary` 是浅色，填充后文字看不清；自造滑钮跟宿主不一致 | 按钮改描边（`label-primary` 边框 + 加粗），开关改宿主同款复选框（`accent-color: var(--dsw-alias-label-primary)`） |
+| 命令是 `& dl.ps1`，curl 写在脚本里 | 雷达完全没反应（没有胶囊、没有通知） | 以前只看 `tools/pre-execute` 里那条命令文本。1.2.0 起会读被调用的脚本内容再认（`.ps1 .sh .cmd .bat .mjs .js .py`） |
+| `-o "$tmp\part$i.bin"` 变量路径 | 路径被当成相对路径接到 cwd 后面，或 stat 不到 → 进度永远 0 | 先按脚本里的 `$var = '值'` 还原，再拼 cwd；还还原不掉就退成「目录模式」，按该目录里那批文件总大小算 |
 
 ## 验证状态
 
@@ -98,6 +100,7 @@ node test.mjs
 - 未验证：`keepDoneSec` 内「完成态胶囊常驻」那版 `client.js` 还没在页面上刷新看过（改动很小，刷新页面即生效）。
 - 2026-12-05 v1.1.0：配置搬进 DSH 设置页（设置 → 下载雷达 / 插件详情页配置卡片）。路由的 GET / POST / reset 与 `~/.dsh/dsh-download-radar.json` 落盘已用探针跑通；**页面里的表单渲染待重启后看一眼**。
 - 2026-12-05 v1.1.1 / v1.1.2：设置页实测通过——保存与恢复默认都正确落到 `~/.dsh/dsh-download-radar.json`，改阈值立即生效；开关改成宿主同款复选框；「顶部进度条」的开关补进设置页（先前只在胶囊弹层里，关掉就没有入口重开）。12 MB @ ~100 KB/s 实测胶囊全程可见。
+- 2026-12-08 v1.2.0：脚本里的下载也能认 —— `node test.mjs` 四个场景全绿（新增《脚本里的下载（变量输出路径 · 多个输出文件）》）。**Host 改动要重启 DSH 才加载**；目录模式会把同目录里的无关文件一起算，分块下载最好用专用目录。
 
 ## 作者其他项目
 

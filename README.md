@@ -98,6 +98,8 @@ The "top progress bar" switch is not part of the Host config — it is **a local
 - Not verified: the version of `client.js` where the finished pill persists for `keepDoneSec` has not been looked at in the page yet (a small change; a refresh applies it).
 - 2026-12-05 v1.1.0: configuration moved into the DSH settings page (Settings → Download radar / the Config card on the plugin detail page). The routes' GET / POST / reset and writing `~/.dsh/dsh-download-radar.json` were exercised with probes; **the form rendering in the page remains to be looked at after a restart**.
 - 2026-12-05 v1.1.1 / v1.1.2: the settings page was verified — save and restore-default both land correctly in `~/.dsh/dsh-download-radar.json`, and a threshold change applies immediately; toggles are the host's own checkboxes; the "top progress bar" switch was added to the settings page (it used to exist only in the pill popover, so once off there was no way back). Measured with 12 MB @ ~100 KB/s, the pill was visible throughout.
+- 2026-12-08 v1.2.0: downloads hidden inside a script are now recognised too (`& dl.ps1` → the script body is read and parsed) — `node test.mjs` passes four scenarios, including the new "download inside a script (variable output path · several output files)". **Host changes need a DSH restart to load**; directory mode also counts unrelated files sitting in the same folder, so give parallel chunked downloads their own folder.
+- 2026-12-08 v1.2.1: `-o NUL` / `-o /dev/null` are discard sinks, not downloads 鈥?they used to create a phantom task with a pill stuck at 0% (found while running `curl -o NUL` connectivity tests); `node test.mjs` passes five scenarios, including the new "discard sink does not create a task".
 
 ## Other projects by the author
 

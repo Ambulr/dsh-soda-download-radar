@@ -104,24 +104,135 @@ function trimUrlPunct(url) {
   return String(url).replace(/[),.;:!?'"]+$/g, '');
 }
 
+const OUT_PATH_PATTERNS = [
+  /-OutFile\s+(?:"([^"]+)"|'([^']+)'|(\S+))/i,
+  /-Destination\s+(?:"([^"]+)"|'([^']+)'|(\S+))/i,
+  /--output-document\s+(?:"([^"]+)"|'([^']+)'|(\S+))/i,
+  /--output\s+(?:"([^"]+)"|'([^']+)'|(\S+))/i,
+  /(?:^|\s)-O\s+(?:"([^"]+)"|'([^']+)'|(\S+))/i,
+  /(?:^|\s)-o\s+(?:"([^"]+)"|'([^']+)'|(\S+))/i,
+];
+
+// 丢弃型输出（NUL、/dev/null…）不是文件，别当下载任务盯 ——
+// 否则 `curl -o NUL -w "%{http_code}" ...` 这种测速 / 只取状态码的命令，
+// 会在标题栏挂一个永远停在 0% 的胶囊（2026-12-08 主人实测撞到）。
+function isDiscardOut(value) {
+  const v = String(value || '').trim().toLowerCase();
+  return v === 'nul' || v === 'nul:' || v === '/dev/null'
+    || v === '/dev/stdout' || v === '/dev/stderr';
+}
+
+/** 一条命令（或展开后的脚本文本）里所有的输出路径，按出现顺序去重。 */
+function findAllOutPaths(command) {
+  const found = [];
+  for (const re of OUT_PATH_PATTERNS) {
+    const global = new RegExp(re.source, re.flags.includes('g') ? re.flags : re.flags + 'g');
+    let match;
+    while ((match = global.exec(command)) !== null) {
+      const value = stripQuotes(match[1] || match[2] || match[3] || '');
+      if (!value || value.startsWith('-')) continue;
+      if (isDiscardOut(value)) continue;
+      if (found.includes(value)) continue;
+      found.push(value);
+    }
+  }
+  return found;
+}
+
 function findOutPath(command) {
   // 顺序有讲究：先认长参数，再认 -o / -O，避免 -OutFile 被 -o 抢先吃掉。
-  const patterns = [
-    /-OutFile\s+(?:"([^"]+)"|'([^']+)'|(\S+))/i,
-    /-Destination\s+(?:"([^"]+)"|'([^']+)'|(\S+))/i,
-    /--output-document\s+(?:"([^"]+)"|'([^']+)'|(\S+))/i,
-    /--output\s+(?:"([^"]+)"|'([^']+)'|(\S+))/i,
-    /(?:^|\s)-O\s+(?:"([^"]+)"|'([^']+)'|(\S+))/i,
-    /(?:^|\s)-o\s+(?:"([^"]+)"|'([^']+)'|(\S+))/i,
-  ];
-  for (const re of patterns) {
-    const m = re.exec(command);
-    if (!m) continue;
-    const value = stripQuotes(m[1] || m[2] || m[3] || '');
-    if (!value || value.startsWith('-')) continue;
-    return value;
+  return findAllOutPaths(command)[0] || null;
+}
+
+/* ---- 脚本里的下载：命令是 `& "xxx.ps1"` 时也要认得出来 ---- */
+
+/** 命令里引用的脚本文件（绝对路径），扩展名限定成会被执行的几类。 */
+const SCRIPT_REF_RE = /([A-Za-z]:[\\/][^"'|;&()\r\n]*?\.(?:ps1|sh|cmd|bat|mjs|js|py))\b/gi;
+const SCRIPT_MAX_BYTES = 256 * 1024;
+
+/**
+ * 命令本身没有 curl/wget 字眼时，看一眼它调用的脚本里写了什么。
+ * 只读、只读第一个命中的脚本；文件不存在或太大就放弃。
+ */
+function expandScriptCommand(command, exec) {
+  if (!command) return command;
+  if (DOWNLOADER_RE.test(command)) return command;
+  const base = agentCwd(exec) || process.cwd();
+  for (const match of command.matchAll(SCRIPT_REF_RE)) {
+    const ref = match[1];
+    const file = path.isAbsolute(ref) ? ref : path.resolve(base, ref);
+    try {
+      const st = fs.statSync(file);
+      if (!st.isFile() || st.size > SCRIPT_MAX_BYTES) continue;
+      const text = fs.readFileSync(file, 'utf8');
+      if (!DOWNLOADER_RE.test(text)) continue;
+      // 命令 + 脚本文本拼在一起继续解析：URL / 变量 / -o 都在脚本文本里
+      return `${command}\n${text}`;
+    } catch {}
   }
-  return null;
+  return command;
+}
+
+/** 从脚本文本里扒 `$var = '值'` 这种简单赋值，够拼出静态目录就行。 */
+function scriptVariables(text) {
+  const vars = new Map();
+  const re = /(?:^|\n)[ \t]*\$([A-Za-z_][\w]*)[ \t]*=[ \t]*(?:'([^'\r\n]*)'|"([^"\r\n]*)")/g;
+  for (const match of text.matchAll(re)) {
+    const value = match[2] ?? match[3] ?? '';
+    if (!vars.has(match[1])) vars.set(match[1], value);
+  }
+  return vars;
+}
+
+function applyVariables(text, vars) {
+  if (!text || !vars || vars.size === 0) return text;
+  return text.replace(/\$([A-Za-z_][\w]*)/g, (whole, name) => (vars.has(name) ? vars.get(name) : whole));
+}
+
+/** 还剩 `$var` / `%VAR%` / `*` / `{` 之类就是没法直接 stat 的路径。 */
+function hasUnresolved(text) {
+  return /[$%{}*]/.test(String(text || ''));
+}
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * `Z:\dir\part$i.bin` 这种：目录是死的，文件名是活的 ->
+ * 按「目录里匹配的一批文件总大小」算进度（分块下载每段一个文件正是这样）。
+ */
+function toDirPlan(rawPath) {
+  const match = /^(.*[\\/])([^\\/]*)$/.exec(String(rawPath || ''));
+  if (!match) return null;
+  const dir = match[1].replace(/[\\/]+$/, '');
+  if (!dir || hasUnresolved(dir)) return null;
+  const name = match[2] || '*';
+  const star = '\u0000';
+  const pattern = name.replace(/\$[A-Za-z_:][\w:]*|%[A-Za-z_][\w]*%/g, star).replace(/[*?{}\[\]()]/g, star);
+  const body = pattern.split(star).map(escapeRegExp).join('.*');
+  try {
+    return { dirPath: dir, nameRe: new RegExp(`^${body}$`, 'i') };
+  } catch {
+    return null;
+  }
+}
+
+/** 目录模式下把「目录里匹配的一批文件」大小加起来（分块下载各写各的段）。 */
+function sumDir(dir, nameRe) {
+  try {
+    let sum = 0;
+    for (const entry of fs.readdirSync(dir)) {
+      if (nameRe && !nameRe.test(entry)) continue;
+      try {
+        const st = fs.statSync(path.join(dir, entry));
+        if (st.isFile()) sum += st.size;
+      } catch {}
+    }
+    return sum;
+  } catch {
+    return null;
+  }
 }
 
 function agentCwd(exec) {
@@ -151,14 +262,17 @@ function resolveOutPath(raw, exec) {
 function planBatch(exec) {
   if (!exec || typeof exec.name !== 'string') return null;
   const args = exec.arguments && typeof exec.arguments === 'object' ? exec.arguments : {};
-  const command = typeof args.command === 'string'
+  let command = typeof args.command === 'string'
     ? args.command
     : typeof args.cmd === 'string'
       ? args.cmd
       : typeof args.input === 'string'
         ? args.input
         : '';
-  if (!command || !DOWNLOADER_RE.test(command)) return null;
+  if (!command) return null;
+  // 命令只是 `& script.ps1` / `node x.mjs` 时，把脚本内容读出来继续认（2026-12-08 补）
+  command = expandScriptCommand(command, exec);
+  if (!DOWNLOADER_RE.test(command)) return null;
 
   const urls = [];
   const seen = new Set();
@@ -171,28 +285,81 @@ function planBatch(exec) {
   if (urls.length === 0) return null;
 
   const rawOut = findOutPath(command);
-  const outPath = resolveOutPath(rawOut, exec);
   const isClone = /git\s+clone\b/i.test(command);
+
+  // 输出路径可能有三种情况：
+  //   1. 普通静态路径 —— 直接 stat 那个文件；
+  //   2. 一次写好几个文件（分块 / 多段）—— 目录相同就按目录汇总；
+  //   3. -o 后面是脚本变量（$tmp\part$i.bin）—— 先按简单赋值还原，还原不掉再按目录汇总。
+  const vars = scriptVariables(command);
+  const resolvedOuts = findAllOutPaths(command)
+    .map((raw) => {
+      // 顺序要紧：先还原变量再拼 cwd，否则 $tmp 会被当成相对路径接到工作目录后面。
+      const expanded = applyVariables(raw, vars);
+      if (hasUnresolved(expanded)) return expanded;
+      return resolveOutPath(expanded, exec);
+    })
+    .filter(Boolean);
+  const staticOuts = resolvedOuts.filter((p) => !hasUnresolved(p));
+  const dynamicOuts = resolvedOuts.filter((p) => hasUnresolved(p));
+
+  let outPath = null;
+  let dirPlan = null;
+  if (staticOuts.length >= 2) {
+    const dirs = [...new Set(staticOuts.map((p) => path.dirname(p).toLowerCase()))];
+    if (dirs.length === 1) {
+      dirPlan = { dirPath: path.dirname(staticOuts[0]), nameRe: null };
+    } else {
+      outPath = staticOuts[0];
+    }
+  } else if (staticOuts.length === 1) {
+    outPath = staticOuts[0];
+  } else if (dynamicOuts.length > 0) {
+    dirPlan = toDirPlan(resolveOutPath(dynamicOuts[0], exec));
+  }
+  // curl -O / --remote-name：文件名取 URL 尾巴，落在 cwd
+  if (!outPath && !dirPlan && /(?:^|\s)(?:-O|--remote-name)(?:\s|$)/.test(command)) {
+    const guess = fileNameOf(urls[0]);
+    if (guess && !/[\\/]/.test(guess)) {
+      const candidate = resolveOutPath(decodeURIComponent(guess), exec);
+      if (candidate && !hasUnresolved(candidate)) outPath = candidate;
+    }
+  }
 
   // Invoke-WebRequest / curl 不带 -OutFile / -o 时是把内容读进内存或打到 stdout，
   // 那不是「下载任务」——不认，否则一次接口查询就会被当成下载盯上。
-  if (!outPath && !isClone) return null;
+  if (!outPath && !dirPlan && !isClone) return null;
 
   // 一个命令里多个 URL 但只有一个 -o：那是 aria2c 的多镜像（同一份文件），
   // 别拆成多个任务重复计数，只留第一条 URL，其余记成镜像。
   const multipleUrls = urls.length > 1;
   const sharedOutput = multipleUrls && outPath !== null;
 
-  const tasks = sharedOutput
-    ? [{ url: urls[0], outPath, index: 0, mirrors: urls.slice(1) }]
-    : urls.map((url, index) => ({
+  const dirPath = dirPlan ? dirPlan.dirPath : null;
+  const nameRe = dirPlan ? dirPlan.nameRe : null;
+  let tasks;
+  if (dirPlan) {
+    // 目录模式：分块下载每段一个文件、名字还是变量，文件名对不上号 ——
+    // 合并成一个任务，总大小 = 各 URL 的 Content-Length 之和。
+    tasks = [{ url: urls[0], urls: urls.slice(), outPath: null, dirPath, nameRe, index: 0, mirrors: [] }];
+  } else if (sharedOutput) {
+    tasks = [{ url: urls[0], outPath, dirPath: null, nameRe: null, index: 0, mirrors: urls.slice(1) }];
+  } else {
+    tasks = urls.map((url, index) => ({
       url,
       outPath: multipleUrls ? null : outPath,
+      dirPath: null,
+      nameRe: null,
       index,
     }));
+  }
 
   const first = tasks[0];
-  const labelBase = rawOut ? path.basename(rawOut) : fileNameOf(urls[0]);
+  const labelBase = dirPath
+    ? path.basename(dirPath)
+    : rawOut
+      ? path.basename(rawOut)
+      : fileNameOf(urls[0]);
   return {
     command,
     outPath,
@@ -343,7 +510,10 @@ class DownloadRadar {
       status: 'running',
       tasks: plan.tasks.map((item) => ({
         url: item.url,
+        urls: Array.isArray(item.urls) && item.urls.length > 1 ? item.urls.slice() : undefined,
         outPath: item.outPath,
+        dirPath: item.dirPath || null,
+        nameRe: item.nameRe || null,
         mirrors: Array.isArray(item.mirrors) ? item.mirrors : [],
         downloaded: 0,
         total: null,
@@ -434,7 +604,9 @@ class DownloadRadar {
     for (const task of batch.tasks) {
       if (task.status !== 'running') continue;
       let size = null;
-      if (task.outPath) {
+      if (task.dirPath) {
+        size = sumDir(task.dirPath, task.nameRe);
+      } else if (task.outPath) {
         try {
           const st = fs.statSync(task.outPath);
           if (st.isFile()) size = st.size;
@@ -473,9 +645,13 @@ class DownloadRadar {
 
   probeTotal(batch, task) {
     task.probing = true;
-    probeContentLength(task.url)
-      .then((total) => {
-        if (total && total > 0) task.total = total;
+    const urls = Array.isArray(task.urls) && task.urls.length > 1 ? task.urls : [task.url];
+    Promise.all(urls.map((url) => probeContentLength(url).catch(() => null)))
+      .then((totals) => {
+        const known = totals.filter((n) => Number.isFinite(n) && n > 0);
+        if (known.length === 0) return;
+        // 多段下载时每段地址都 HEAD 一次，总大小相加
+        task.total = known.reduce((sum, n) => sum + n, 0);
       })
       .catch(() => {})
       .finally(() => {
@@ -560,7 +736,8 @@ class DownloadRadar {
 
   notifyStart(batch) {
     const summary = this.summaryOf(batch);
-    const target = batch.tasks[0]?.outPath || batch.tasks[0]?.url || batch.label;
+    const firstTask = batch.tasks[0];
+    const target = firstTask?.outPath || firstTask?.dirPath || firstTask?.url || batch.label;
     const text = [
       `【下载雷达】开始盯「${batch.label}」→ ${shortPath(target)}`,
       `进度：${describeLine(batch, summary)}`,
@@ -649,7 +826,7 @@ class DownloadRadar {
           tasks: batch.tasks.map((task) => ({
             url: task.url,
             host: hostOf(task.url),
-            outPath: task.outPath,
+            outPath: task.outPath || task.dirPath || null,
             mirrors: Array.isArray(task.mirrors) ? task.mirrors : [],
             downloaded: task.downloaded,
             total: task.total,

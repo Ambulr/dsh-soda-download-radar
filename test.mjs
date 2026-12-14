@@ -201,6 +201,208 @@ async function scenario({ label, size, chunk, delayMs, slowMinKiBps, slowWindowS
   try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {}
 }
 
+// 场景：命令只是 `& script.ps1`，curl、变量路径、多个输出文件全写在脚本里。
+// 这是 2026-12-08 补的：之前雷达只认工具参数里那条命令，脚本里的下载完全看不见。
+async function scriptScenario() {
+  console.log('\n[场景] 脚本里的下载（变量输出路径 · 多个输出文件）');
+  const size = 1024 * 1024;
+  const fileServer = await startFileServer({ size, chunk: 32 * 1024, delayMs: 30 });
+  const port = fileServer.address().port;
+  const urlA = `http://127.0.0.1:${port}/a.bin`;
+  const urlB = `http://127.0.0.1:${port}/b.bin`;
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dlr-script-'));
+  const incoming = path.join(tmp, 'incoming');
+  fs.mkdirSync(incoming, { recursive: true });
+  const script = path.join(tmp, 'dl.ps1');
+  fs.writeFileSync(script, [
+    `$tmp = '${incoming}'`,
+    `curl.exe -L -s -o "$tmp\\part0.bin" ${urlA}`,
+    `curl.exe -L -s -o "$tmp\\part1.bin" ${urlB}`,
+    '',
+  ].join('\n'), 'utf8');
+
+  const { apply } = await import(pluginUrl);
+  const handlers = new Map();
+  const routes = new Map();
+  const webServer = {
+    register(route) {
+      routes.set(route.path, route);
+      return () => routes.delete(route.path);
+    },
+    tapIndex() {
+      return () => {};
+    },
+  };
+  let cleanup = null;
+  const ctx = {
+    effect(fn) {
+      cleanup = fn();
+      return () => { if (typeof cleanup === 'function') cleanup(); };
+    },
+    on(name, fn) { handlers.set(name, fn); },
+    get(name) { return name === 'webServer' ? webServer : undefined; },
+    logger: { warn() {} },
+  };
+  apply(ctx, {
+    tickMs: 300,
+    slowMinKiBps: 0,
+    slowWindowSec: 4,
+    slowCooldownSec: 10,
+    sessionNotices: true,
+    keepDoneSec: 5,
+    progressReportSec: 0,
+  });
+
+  async function getState() {
+    const route = routes.get('/dsh-download-radar/state');
+    if (!route) return null;
+    return new Promise((resolve) => {
+      const res = {
+        statusCode: 200,
+        writeHead() {},
+        end(body) {
+          try { resolve(JSON.parse(body)); } catch { resolve(null); }
+        },
+      };
+      const req = { method: 'GET', url: '/dsh-download-radar/state', headers: {}, on() {}, destroy() {} };
+      Promise.resolve(route.handler(req, res)).catch(() => resolve(null));
+    });
+  }
+
+  const notices = [];
+  const agent = {
+    id: 'test-session',
+    status: 'running',
+    inject(m) { notices.push({ mode: 'inject', text: m.content[0].text }); },
+    followup(m) { notices.push({ mode: 'followup', text: m.content[0].text }); },
+  };
+
+  const call = {
+    name: 'pwsh',
+    callId: 'call-script-' + Math.random(),
+    arguments: { command: `& "${script}"` },
+    agent,
+  };
+  handlers.get('tools/pre-execute')(call, () => Promise.resolve({ kind: 'allow' }));
+
+  const spawnOne = (out, url) => new Promise((resolve) => {
+    const child = spawn('curl.exe', ['-L', '-s', '-o', out, url], { windowsHide: true });
+    child.on('exit', () => resolve());
+    child.on('error', () => resolve());
+  });
+
+  let lastState = null;
+  let sawRunning = false;
+  const poll = setInterval(async () => {
+    try {
+      const state = await getState();
+      lastState = state;
+      if (state.running > 0) sawRunning = true;
+    } catch {}
+  }, 250);
+
+  await Promise.all([
+    spawnOne(path.join(incoming, 'part0.bin'), urlA),
+    spawnOne(path.join(incoming, 'part1.bin'), urlB),
+  ]);
+  clearInterval(poll);
+  await new Promise((r) => setTimeout(r, 1200));
+  try { lastState = await getState(); } catch {}
+
+  handlers.get('tools/result')(call, { isError: false });
+  await new Promise((r) => setTimeout(r, 600));
+  if (typeof cleanup === 'function') cleanup();
+  fileServer.close();
+
+  const batch = lastState?.batches?.[0];
+  check('识别出脚本里的下载', Boolean(batch), JSON.stringify(lastState?.batches?.[0]?.label));
+  check('看到过进行中的任务', sawRunning);
+  if (batch) {
+    check('按目录统计（outPath 是目录）', batch.tasks[0]?.outPath === incoming, JSON.stringify(batch.tasks[0]?.outPath));
+    check('两个文件都算进已下载', batch.downloaded === size * 2, `downloaded=${batch.downloaded}`);
+    check('总大小用两个地址相加', batch.status === 'done' && batch.percent >= 99,
+      `status=${batch.status} percent=${batch.percent} total=${batch.tasks[0]?.total}`);
+  }
+  check('发出过开始通知', notices.some((n) => n.text.includes('开始盯')));
+
+  try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {}
+}
+
+// 场景：`curl -o NUL` 只是丢弃输出（只取状态码 / 测速），不是下载任务。
+// 之前会当成下载盯上一个永远不变的「文件」，标题栏挂一颗 0% 的胶囊
+// （2026-12-08 主人实测：我跑 curl 测速时右上角冒出了胶囊）。
+async function discardScenario() {
+  console.log('\n[场景] 丢弃型输出（-o NUL / -o /dev/null）不建任务');
+  const { apply } = await import(pluginUrl);
+  const handlers = new Map();
+  const routes = new Map();
+  const webServer = {
+    register(route) {
+      routes.set(route.path, route);
+      return () => routes.delete(route.path);
+    },
+    tapIndex() {
+      return () => {};
+    },
+  };
+  let cleanup = null;
+  const ctx = {
+    effect(fn) {
+      cleanup = fn();
+      return () => { if (typeof cleanup === 'function') cleanup(); };
+    },
+    on(name, fn) { handlers.set(name, fn); },
+    get(name) { return name === 'webServer' ? webServer : undefined; },
+    logger: { warn() {} },
+  };
+  apply(ctx, { tickMs: 300, sessionNotices: true, progressReportSec: 0 });
+
+  async function getState() {
+    const route = routes.get('/dsh-download-radar/state');
+    if (!route) return null;
+    return new Promise((resolve) => {
+      const res = {
+        statusCode: 200,
+        writeHead() {},
+        end(body) {
+          try { resolve(JSON.parse(body)); } catch { resolve(null); }
+        },
+      };
+      const req = { method: 'GET', url: '/dsh-download-radar/state', headers: {}, on() {}, destroy() {} };
+      Promise.resolve(route.handler(req, res)).catch(() => resolve(null));
+    });
+  }
+
+  const agent = { id: 'test-session', status: 'running', inject() {}, followup() {} };
+  const commands = [
+    'curl.exe -s -o NUL -w "%{http_code}" https://example.com',
+    'curl -s -o /dev/null -w "%{http_code}" https://example.com',
+    'curl.exe -s --output NUL https://example.com',
+  ];
+  for (const command of commands) {
+    const call = { name: 'pwsh', callId: 'call-' + Math.random(), arguments: { command }, agent };
+    handlers.get('tools/pre-execute')(call, () => Promise.resolve({ kind: 'allow' }));
+  }
+  await new Promise((r) => setTimeout(r, 500));
+  const state = await getState();
+  const batches = state?.batches || [];
+  check('丢弃型输出不建任务', batches.length === 0, JSON.stringify(batches.map((b) => b.label)));
+
+  // 真下载（普通路径）仍要认，别为了 NUL 把正常任务也丢了。
+  const real = {
+    name: 'pwsh',
+    callId: 'call-real-' + Math.random(),
+    arguments: { command: 'curl.exe -s -o "Z:\\tmp-out.bin" https://example.com/x.bin' },
+    agent,
+  };
+  handlers.get('tools/pre-execute')(real, () => Promise.resolve({ kind: 'allow' }));
+  await new Promise((r) => setTimeout(r, 300));
+  const state2 = await getState();
+  check('普通 -o 仍被识别', (state2?.batches?.length ?? 0) === 1, JSON.stringify(state2?.batches?.map((b) => b.label)));
+  if (typeof cleanup === 'function') cleanup();
+}
+
 async function main() {
   // 配置读写隔离到临时目录，别碰主人真实的 ~/.dsh/dsh-download-radar.json
   process.env.DSH_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'dlr-home-'));
@@ -238,6 +440,9 @@ async function main() {
     expectSlow: false,
     extraUrls: 1,
   });
+
+  await scriptScenario();
+  await discardScenario();
 
   console.log(`\n${failures === 0 ? '全部通过' : failures + ' 项失败'}`);
   process.exitCode = failures === 0 ? 0 : 1;
