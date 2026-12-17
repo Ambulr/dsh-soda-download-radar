@@ -403,6 +403,75 @@ async function discardScenario() {
   if (typeof cleanup === 'function') cleanup();
 }
 
+// 场景：文件没下满（断流）不能冒充「下载完成」（2026-12-17 修）。
+// 已知总大小时按下载量核；同步路径、后台「15 秒没长就收工」路径都要能报 incomplete。
+async function incompleteScenario({ background }) {
+  console.log(`\n[场景] 断流没下满不冒充完成（${background ? '后台任务' : '同步任务'}）`);
+  const size = 2 * 1024 * 1024;
+  const fileServer = await startFileServer({ size, chunk: 1024 * 1024, delayMs: 1 });
+  const port = fileServer.address().port;
+  const url = `http://127.0.0.1:${port}/cut.bin`;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dlr-cut-'));
+  const target = path.join(tmp, 'cut.bin');
+
+  const { apply } = await import(pluginUrl);
+  const handlers = new Map();
+  const routes = new Map();
+  const webServer = {
+    register(route) { routes.set(route.path, route); return () => routes.delete(route.path); },
+    tapIndex() { return () => {}; },
+  };
+  let cleanup = null;
+  const ctx = {
+    effect(fn) { cleanup = fn(); return () => { if (typeof cleanup === 'function') cleanup(); }; },
+    on(name, fn) { handlers.set(name, fn); },
+    get(name) { return name === 'webServer' ? webServer : undefined; },
+    logger: { warn() {} },
+  };
+  apply(ctx, { tickMs: 300, slowMinKiBps: 0, slowWindowSec: 4, slowCooldownSec: 10, sessionNotices: true, keepDoneSec: 5, progressReportSec: 0 });
+
+  async function getState() {
+    const route = routes.get('/dsh-download-radar/state');
+    if (!route) return null;
+    return new Promise((resolve) => {
+      const res = { statusCode: 200, writeHead() {}, end(body) { try { resolve(JSON.parse(body)); } catch { resolve(null); } } };
+      const req = { method: 'GET', url: '/dsh-download-radar/state', headers: {}, on() {}, destroy() {} };
+      Promise.resolve(route.handler(req, res)).catch(() => resolve(null));
+    });
+  }
+
+  const notices = [];
+  const agent = {
+    id: 'test-session',
+    status: 'running',
+    inject(m) { notices.push({ mode: 'inject', text: m.content[0].text }); },
+    followup(m) { notices.push({ mode: 'followup', text: m.content[0].text }); },
+  };
+  const call = {
+    name: 'pwsh',
+    callId: 'call-cut-' + Math.random(),
+    arguments: { command: `curl.exe -s -o "${target}" ${url}`, ...(background ? { run_in_background: true } : {}) },
+    agent,
+  };
+  handlers.get('tools/pre-execute')(call, () => Promise.resolve({ kind: 'allow' }));
+  // 模拟落盘一半（总大小 2 MB，只下来 1 MB）
+  fs.writeFileSync(target, Buffer.alloc(size / 2, 7));
+  await new Promise((r) => setTimeout(r, 800)); // 等 HEAD 探测拿到 total
+  handlers.get('tools/result')(call, { isError: false }); // 后台：命令已交出去；同步：命令回来
+  if (background) await new Promise((r) => setTimeout(r, 16200)); // 后台等「15 秒没长」收工
+  else await new Promise((r) => setTimeout(r, 200));
+
+  const state = await getState();
+  const batch = state?.batches?.[0];
+  check('没下满不算完成', batch?.status === 'incomplete', `status=${batch?.status}`);
+  check('通知写的是未完成', notices.some((n) => n.text.includes('下载未完成')), JSON.stringify(notices.map((n) => n.text.slice(0, 30))));
+  check('没冒充「下载完成」', !notices.some((n) => n.text.includes('【下载完成】')));
+
+  if (typeof cleanup === 'function') cleanup();
+  fileServer.close();
+  try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {}
+}
+
 async function main() {
   // 配置读写隔离到临时目录，别碰主人真实的 ~/.dsh/dsh-download-radar.json
   process.env.DSH_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'dlr-home-'));
@@ -443,6 +512,8 @@ async function main() {
 
   await scriptScenario();
   await discardScenario();
+  await incompleteScenario({ background: false });
+  await incompleteScenario({ background: true });
 
   console.log(`\n${failures === 0 ? '全部通过' : failures + ' 项失败'}`);
   process.exitCode = failures === 0 ? 0 : 1;

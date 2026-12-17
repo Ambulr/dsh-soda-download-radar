@@ -330,8 +330,10 @@ window.__ModuleLoader__.load({
       const crashed = running.some(function (b) {
         return (b.alerts || []).some(function (a) { return a.kind === 'slow'; });
       });
+      const anyIncomplete = batches.some(function (b) { return b.status === 'incomplete'; });
+      const anyFailed = batches.some(function (b) { return b.status === 'failed'; });
       const percentText = doneOnly
-        ? '完成'
+        ? (anyIncomplete ? '未下完' : anyFailed ? '失败' : '完成')
         : totalPercent == null ? '下载中' : Math.min(100, totalPercent).toFixed(1) + '%';
       const sizeText = doneOnly
         ? formatBytes(batches.reduce(function (sum, b) { return sum + (b.downloaded || 0); }, 0))

@@ -562,15 +562,29 @@ class DownloadRadar {
 
   finishBatch(batch, status) {
     if (batch.status !== 'running') return;
+    const endedAt = Date.now();
+    // 先把 batch.status 置成终态：sampleBatch 末尾发现所有 task 都结束时还会
+    // 调一次 finishBatch，batch.status 不是 running 就会被它直接挡回去。
     batch.status = status;
-    batch.endedAt = Date.now();
+    batch.endedAt = endedAt;
+    // 最后再采一次文件大小（task 还是 running，sampleBatch 才会读 stat）。
+    // 原来这里是先改 task.status 再 sampleBatch，循环里直接 continue，等于没采。
+    this.sampleBatch(batch, endedAt);
+    // 2026-12-17：后台任务靠「文件 15 秒没长」收工，中途断流（文件没下满）也会被记成完成。
+    // 已知总大小时按下载量核一遍：没下满 = incomplete，不冒充「下载完成」。
+    if (status === 'done') {
+      const summary = this.summaryOf(batch);
+      if (summary.knownTotal && summary.total > 0 && summary.downloaded < summary.total) {
+        status = 'incomplete';
+        batch.status = 'incomplete';
+      }
+    }
     for (const task of batch.tasks) {
       if (task.status === 'running') {
         task.status = status;
-        task.doneAt = batch.endedAt;
+        task.doneAt = endedAt;
       }
     }
-    this.sampleBatch(batch, batch.endedAt);
     if (!batch.doneNotified) {
       batch.doneNotified = true;
       this.notifyDone(batch);
@@ -751,11 +765,15 @@ class DownloadRadar {
     if (!summary.total && summary.downloaded === 0) return;
     const elapsedSec = Math.max(0, Math.round(((batch.endedAt || Date.now()) - batch.startedAt) / 1000));
     const avg = elapsedSec > 0 ? summary.downloaded / elapsedSec : 0;
+    const failed = batch.status === 'failed';
+    const incomplete = batch.status === 'incomplete';
+    const head = failed ? '【下载失败】' : incomplete ? '【下载未完成】' : '【下载完成】';
+    const tail = failed ? '（失败）' : incomplete ? '（文件没下满，可能中途断流）' : '';
     const text = [
-      `【下载完成】「${batch.label}」${batch.status === 'failed' ? '（失败）' : ''}`,
+      `${head}「${batch.label}」${tail}`,
       `${summary.knownTotal ? `${((summary.downloaded / summary.total) * 100).toFixed(0)}% · ` : ''}${formatBytes(summary.downloaded)}${summary.knownTotal ? `/${formatBytes(summary.total)}` : ''} · 用时 ${formatDuration(elapsedSec)} · 平均 ${formatSpeed(avg)}`,
     ].join('\n');
-    this.notify(batch, text, batch.status === 'failed' ? 'followup' : 'auto');
+    this.notify(batch, text, (failed || incomplete) ? 'followup' : 'auto');
   }
 
   notify(batch, text, mode) {
@@ -800,6 +818,10 @@ class DownloadRadar {
       const victim = sorted.shift();
       if (victim.status === 'running') continue;
       this.batches.delete(victim.id);
+    }
+    // 被清掉的批次别在 byCall 里留死映射（没有 result 的调用只进不出）
+    for (const [callId, batchId] of this.byCall) {
+      if (!this.batches.has(batchId)) this.byCall.delete(callId);
     }
   }
 
